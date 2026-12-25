@@ -135,12 +135,22 @@ json::ParseOptions GetInitialParseOptions(json::ParseOptions options) {
   return options;
 }
 
-Result<std::shared_ptr<StructType>> ParseToStructType(
-    std::string_view data, const json::ParseOptions& parse_options, MemoryPool* pool) {
-  auto full_buffer = std::make_shared<Buffer>(data);
-  std::shared_ptr<Buffer> buffer, partial;
-  auto chunker = json::MakeChunker(parse_options);
-  RETURN_NOT_OK(chunker->Process(full_buffer, &buffer, &partial));
+// Infer the type of the objects in the first block without advancing the stream
+Result<std::shared_ptr<StructType>> InspectFirstBlock(
+    io::InputStream* stream, int64_t block_size, const json::ParseOptions& parse_options,
+    MemoryPool* pool) {
+  // Peek one byte past the block to find out whether it is also the last one
+  ARROW_ASSIGN_OR_RAISE(auto data, stream->Peek(block_size + 1));
+  const bool is_final = static_cast<int64_t>(data.size()) <= block_size;
+
+  auto buffer = std::make_shared<Buffer>(data.substr(0, block_size));
+  if (!is_final) {
+    // Leave out the trailing object, as it may continue in the next block
+    std::shared_ptr<Buffer> whole, partial;
+    auto chunker = json::MakeChunker(parse_options);
+    RETURN_NOT_OK(chunker->Process(buffer, &whole, &partial));
+    buffer = std::move(whole);
+  }
 
   std::unique_ptr<json::BlockParser> parser;
   RETURN_NOT_OK(json::BlockParser::Make(pool, parse_options, &parser));
@@ -149,13 +159,6 @@ Result<std::shared_ptr<StructType>> ParseToStructType(
   RETURN_NOT_OK(parser->Finish(&parsed));
 
   return checked_pointer_cast<StructType>(parsed->type());
-}
-
-Result<std::shared_ptr<Schema>> ParseToSchema(std::string_view data,
-                                              const json::ParseOptions& parse_options,
-                                              MemoryPool* pool) {
-  ARROW_ASSIGN_OR_RAISE(auto type, ParseToStructType(data, parse_options, pool));
-  return schema(type->fields());
 }
 
 // Converts a FieldPath to a FieldRef consisting exclusively of field names.
@@ -287,13 +290,13 @@ Result<Future<ReaderPtr>> DoOpenReader(
         if (state->scan_options && state->scan_options->dataset_schema) {
           // Inspect the first block before anything else, so we can derive an explicit
           // schema for the reader based on the dataset schema.
-          ARROW_ASSIGN_OR_RAISE(auto first_block,
-                                state->stream->Peek(state->read_options.block_size));
-          ARROW_ASSIGN_OR_RAISE(auto physical_schema,
-                                ParseToSchema(first_block, state->parse_options,
-                                              state->scan_options->pool));
-          ARROW_ASSIGN_OR_RAISE(state->parse_options.explicit_schema,
-                                GetPartialSchema(*state->scan_options, *physical_schema));
+          ARROW_ASSIGN_OR_RAISE(
+              auto physical_type,
+              InspectFirstBlock(state->stream.get(), state->read_options.block_size,
+                                state->parse_options, state->scan_options->pool));
+          ARROW_ASSIGN_OR_RAISE(
+              state->parse_options.explicit_schema,
+              GetPartialSchema(*state->scan_options, *schema(physical_type->fields())));
           state->parse_options.unexpected_field_behavior =
               json::UnexpectedFieldBehavior::Ignore;
         }
@@ -340,12 +343,11 @@ Result<std::shared_ptr<InspectedFragment>> DoInspectFragment(
       stream, io::BufferedInputStream::Create(format_options.read_options.block_size,
                                               default_memory_pool(), std::move(stream)));
 
-  ARROW_ASSIGN_OR_RAISE(auto first_block,
-                        stream->Peek(format_options.read_options.block_size));
-
   auto parse_options = GetInitialParseOptions(format_options.parse_options);
-  ARROW_ASSIGN_OR_RAISE(auto struct_type,
-                        ParseToStructType(first_block, parse_options, pool));
+  ARROW_ASSIGN_OR_RAISE(
+      auto struct_type,
+      InspectFirstBlock(stream.get(), format_options.read_options.block_size,
+                        parse_options, pool));
 
   std::vector<std::string> column_names;
   column_names.reserve(struct_type->num_fields());

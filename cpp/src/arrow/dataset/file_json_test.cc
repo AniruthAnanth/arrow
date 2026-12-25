@@ -220,6 +220,47 @@ class JsonScanMixin {
     ASSERT_EQ(num_rows, 3);
   }
 
+  void TestScanWithoutTrailingNewline() {
+    struct Case {
+      std::string json;
+      std::string expected;
+      bool newlines_in_values = false;
+    };
+    const std::vector<Case> cases = {
+        {R"({"i":0,"j":1})", R"([{"i":0,"j":1}])"},
+        {R"({"i":0,"j":1} )", R"([{"i":0,"j":1}])"},
+        // "j" is only present in the unterminated object
+        {"{\"i\":0}\n{\"i\":1,\"j\":2}", R"([{"i":0,"j":null},{"i":1,"j":2}])"},
+        {"{\n\"i\":0,\n\"j\":1\n}", R"([{"i":0,"j":1}])", /*newlines_in_values=*/true},
+    };
+
+    auto dataset_schema = schema({field("i", int64()), field("j", int64())});
+    this_->SetSchema(dataset_schema->fields());
+
+    for (const auto& c : cases) {
+      const auto file_size = static_cast<int32_t>(c.json.size());
+      for (int32_t block_size : {file_size, file_size + 1}) {
+        ARROW_SCOPED_TRACE("json = ", c.json, ", block_size = ", block_size);
+        JsonFragmentScanOptions json_options;
+        json_options.parse_options.newlines_in_values = c.newlines_in_values;
+        json_options.read_options.block_size = block_size;
+        this_->SetJsonOptions(std::move(json_options));
+
+        auto fragment = this_->MakeFragment(*ToFileSource(c.json));
+        RecordBatchVector batches;
+        for (auto maybe_batch : this_->Batches(fragment)) {
+          ASSERT_OK_AND_ASSIGN(auto batch, maybe_batch);
+          ASSERT_OK(batch->ValidateFull());
+          batches.push_back(std::move(batch));
+        }
+
+        ASSERT_OK_AND_ASSIGN(auto actual, Table::FromRecordBatches(batches));
+        AssertTablesEqual(*TableFromJSON(dataset_schema, {c.expected}), *actual,
+                          /*same_chunk_layout=*/false);
+      }
+    }
+  }
+
   void TestScanWithParallelDecoding() {
     // Test intra-fragment parallelism, which the JSON reader supports independent of the
     // scanner. We set a small block size to stress thread usage alongside the scanner's
@@ -312,6 +353,7 @@ TEST_P(TestJsonScan, ScanProjectedNested) { TestScanProjectedNested(); }
 TEST_P(TestJsonScan, ScanWithBOM) { TestScanWithBOM(); }
 TEST_P(TestJsonScan, ScanWithCustomParseOptions) { TestScanWithCustomParseOptions(); }
 TEST_P(TestJsonScan, ScanWithCustomBlockSize) { TestScanWithCustomBlockSize(); }
+TEST_P(TestJsonScan, ScanWithoutTrailingNewline) { TestScanWithoutTrailingNewline(); }
 TEST_P(TestJsonScan, ScanWithParallelDecoding) { TestScanWithParallelDecoding(); }
 
 INSTANTIATE_TEST_SUITE_P(TestJsonScan, TestJsonScan,
@@ -327,6 +369,7 @@ TEST_P(TestJsonScanNode, ScanProjectedMissingColumns) { TestScanProjectedMissing
 TEST_P(TestJsonScanNode, ScanWithBOM) { TestScanWithBOM(); }
 TEST_P(TestJsonScanNode, ScanWithCustomParseOptions) { TestScanWithCustomParseOptions(); }
 TEST_P(TestJsonScanNode, ScanWithCustomBlockSize) { TestScanWithCustomBlockSize(); }
+TEST_P(TestJsonScanNode, ScanWithoutTrailingNewline) { TestScanWithoutTrailingNewline(); }
 TEST_P(TestJsonScanNode, ScanWithParallelDecoding) { TestScanWithParallelDecoding(); }
 
 INSTANTIATE_TEST_SUITE_P(TestJsonScanNode, TestJsonScanNode,

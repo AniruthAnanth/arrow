@@ -85,14 +85,14 @@ Status ImportPresentIntervalTypes(OwnedRefNoGIL* interval_types_tuple) {
 
 #define _NUMPY_UNIFY_PROMOTE(DTYPE) \
   case NPY_##DTYPE:                 \
-    current_type_num_ = dtype;      \
-    current_dtype_ = descr;         \
+    SetCurrentDtype(descr, dtype);  \
     return OK;
 
-#define _NUMPY_UNIFY_PROMOTE_TO(DTYPE, NEW_TYPE)               \
-  case NPY_##DTYPE:                                            \
-    current_type_num_ = NPY_##NEW_TYPE;                        \
-    current_dtype_ = PyArray_DescrFromType(current_type_num_); \
+#define _NUMPY_UNIFY_PROMOTE_TO(DTYPE, NEW_TYPE)                                \
+  case NPY_##DTYPE:                                                             \
+    current_type_num_ = NPY_##NEW_TYPE;                                         \
+    current_dtype_.reset(                                                       \
+        reinterpret_cast<PyObject*>(PyArray_DescrFromType(current_type_num_))); \
     return OK;
 
 // Form a consensus NumPy dtype to use for Arrow conversion for a
@@ -101,7 +101,7 @@ class NumPyDtypeUnifier {
  public:
   enum Action { OK, INVALID };
 
-  NumPyDtypeUnifier() : current_type_num_(-1), current_dtype_(nullptr) {}
+  NumPyDtypeUnifier() : current_type_num_(-1) {}
 
   Status InvalidMix(int new_dtype) {
     return Status::Invalid("Cannot mix NumPy dtypes ",
@@ -113,7 +113,7 @@ class NumPyDtypeUnifier {
     auto new_meta = reinterpret_cast<PyArray_DatetimeDTypeMetaData*>(
         PyDataType_C_METADATA(new_descr));
     auto current_meta = reinterpret_cast<PyArray_DatetimeDTypeMetaData*>(
-        PyDataType_C_METADATA(current_dtype_));
+        PyDataType_C_METADATA(current_dtype()));
 
     return Status::Invalid("Cannot mix NumPy datetime64 units ",
                            DatetimeUnitName(current_meta->meta.base), " and ",
@@ -271,7 +271,7 @@ class NumPyDtypeUnifier {
     auto datetime_meta = reinterpret_cast<PyArray_DatetimeDTypeMetaData*>(
         PyDataType_C_METADATA(dtype_obj));
     auto current_meta = reinterpret_cast<PyArray_DatetimeDTypeMetaData*>(
-        PyDataType_C_METADATA(current_dtype_));
+        PyDataType_C_METADATA(current_dtype()));
 
     if (datetime_meta->meta.base != current_meta->meta.base) {
       // Units don't match - this is invalid
@@ -285,8 +285,7 @@ class NumPyDtypeUnifier {
     int dtype = fix_numpy_type_num(descr->type_num);
 
     if (current_type_num_ == -1) {
-      current_dtype_ = descr;
-      current_type_num_ = dtype;
+      SetCurrentDtype(descr, dtype);
       return Status::OK();
     } else if (current_type_num_ == dtype) {
       // Same type, but for datetime we still need to check units match
@@ -333,7 +332,9 @@ class NumPyDtypeUnifier {
 
   bool dtype_was_observed() const { return current_type_num_ != -1; }
 
-  PyArray_Descr* current_dtype() const { return current_dtype_; }
+  PyArray_Descr* current_dtype() const {
+    return reinterpret_cast<PyArray_Descr*>(current_dtype_.obj());
+  }
 
   int current_type_num() const { return current_type_num_; }
 
@@ -373,8 +374,14 @@ class NumPyDtypeUnifier {
     }
   }
 
+  void SetCurrentDtype(PyArray_Descr* descr, int type_num) {
+    Py_INCREF(descr);
+    current_dtype_.reset(reinterpret_cast<PyObject*>(descr));
+    current_type_num_ = type_num;
+  }
+
   int current_type_num_;
-  PyArray_Descr* current_dtype_;
+  OwnedRefNoGIL current_dtype_;
 };
 
 class TypeInferrer {
@@ -465,7 +472,9 @@ class TypeInferrer {
     } else if (arrow::py::is_scalar(obj)) {
       RETURN_NOT_OK(VisitArrowScalar(obj, keep_going));
     } else if (has_numpy() && PyArray_CheckAnyScalarExact(obj)) {
-      RETURN_NOT_OK(VisitDType(PyArray_DescrFromScalar(obj), keep_going));
+      PyArray_Descr* dtype = PyArray_DescrFromScalar(obj);
+      OwnedRef dtype_ref(reinterpret_cast<PyObject*>(dtype));
+      RETURN_NOT_OK(VisitDType(dtype, keep_going));
     } else if (PySet_Check(obj) || (Py_TYPE(obj) == &PyDictValues_Type)) {
       RETURN_NOT_OK(VisitSet(obj, keep_going));
     } else if (has_numpy() && PyArray_Check(obj)) {

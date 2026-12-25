@@ -2744,6 +2744,26 @@ def test_array_from_list_of_timestamps(unit):
 
 
 @pytest.mark.numpy
+def test_infer_type_numpy_datetime_does_not_leak():
+    # GH-45493
+    import tracemalloc
+
+    data = [np.datetime64(0, 's')] * 10_000
+    pa.infer_type(data)
+
+    tracemalloc.start()
+    try:
+        before, _ = tracemalloc.get_traced_memory()
+        pa.infer_type(data)
+        after, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # Less than one byte per value
+    assert after - before < len(data)
+
+
+@pytest.mark.numpy
 def test_array_from_timestamp_with_generic_unit():
     if Version(np.__version__) >= Version("2.5.0"):
         pytest.skip("generic units of timedelta64 deprecated")
